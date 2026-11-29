@@ -227,9 +227,11 @@ func main() {
 			Timestamp: time.Now().Unix(),
 			Payload: map[string]any{
 				"event_name": "desktop.file_created",
+				// folder: the folder the file is in, so a process can move the file next to it (file.move).
 				"data": map[string]any{
 					"file_name":   fileName,
 					"file_path":   filePath,
+					"folder":      filepath.Dir(filePath),
 					"file_size":   fileSize,
 					"extension":   ext,
 					"device_name": config.DeviceName,
