@@ -43,6 +43,9 @@ var DefaultServerURL string
 // address and the --reset hint are shown (attempts are 5 s apart).
 const dialFailuresBeforeHint = 6
 
+// maxPairAttempts bounds how often a typed address is asked again after pairing fails.
+const maxPairAttempts = 5
+
 type DeviceConfig struct {
 	DeviceID    string `json:"device_id,omitempty"`
 	DeviceName  string `json:"device_name"`
@@ -174,12 +177,7 @@ func main() {
 	}
 
 	if isFirstPair {
-		serverURL, err := pairingServer(serverGiven, *serverFlag)
-		if err != nil {
-			log.Fatalf("❌ %v", err)
-		}
-		log.Printf("🔍 Cihaz eşleştirilmemiş. %s ile eşleştirme başlatılıyor...", serverURL)
-		token, err := startPairingFlow(serverURL, pairingFrontend(*frontendFlag, serverURL), *noBrowserFlag)
+		serverURL, token, err := pairDevice(serverGiven, *serverFlag, *frontendFlag, *noBrowserFlag)
 		if err != nil {
 			log.Fatalf("❌ Eşleştirme başarısız: %v", err)
 		}
@@ -289,12 +287,29 @@ func pairingServer(given bool, flagValue string) (string, error) {
 	if given {
 		return serveraddr.Normalize(flagValue)
 	}
-	return serveraddr.Ask(os.Stdin, os.Stdout, DefaultServerURL, stdinIsConsole())
+	return serveraddr.Ask(os.Stdin, os.Stdout, DefaultServerURL, serveraddr.StdinIsConsole())
 }
 
-func stdinIsConsole() bool {
-	info, err := os.Stdin.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+// pairDevice pairs this computer and returns the server and the device token. When the address was
+// typed on the console and pairing fails (a typo, an unreachable server, an expired approval), the
+// person is asked again instead of the window closing.
+func pairDevice(serverGiven bool, serverFlag, frontendFlag string, noBrowser bool) (string, string, error) {
+	for attempt := 1; ; attempt++ {
+		serverURL, err := pairingServer(serverGiven, serverFlag)
+		if err != nil {
+			return "", "", err
+		}
+		log.Printf("🔍 Cihaz eşleştirilmemiş. %s ile eşleştirme başlatılıyor...", serverURL)
+		token, err := startPairingFlow(serverURL, pairingFrontend(frontendFlag, serverURL), noBrowser)
+		if err == nil {
+			return serverURL, token, nil
+		}
+		if serverGiven || !serveraddr.StdinIsConsole() || attempt >= maxPairAttempts {
+			return "", "", err
+		}
+		log.Printf("❌ Eşleştirme başarısız: %v", err)
+		log.Println("↩️ Adresi kontrol edip yeniden girin.")
+	}
 }
 
 // pairingFrontend is the web address sent with pair/init. The server builds the pairing link from
