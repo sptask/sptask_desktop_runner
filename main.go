@@ -25,6 +25,7 @@ import (
 	"github.com/sptask/sptask_desktop_runner/internal/autostart"
 	"github.com/sptask/sptask_desktop_runner/internal/notify"
 	"github.com/sptask/sptask_desktop_runner/internal/protocol"
+	"github.com/sptask/sptask_desktop_runner/internal/serveraddr"
 	oscontext "github.com/sptask/sptask_desktop_runner/internal/context"
 	"github.com/sptask/sptask_desktop_runner/internal/watcher"
 
@@ -32,6 +33,15 @@ import (
 )
 
 var Version = "v1.0.0"
+
+// DefaultServerURL is the SparTask address a release build offers on first start; the release
+// workflow sets it with -ldflags "-X main.DefaultServerURL=...". A development build leaves it
+// empty and asks for the address.
+var DefaultServerURL string
+
+// dialFailuresBeforeHint is how many failed connection attempts in a row pass before the saved
+// address and the --reset hint are shown (attempts are 5 s apart).
+const dialFailuresBeforeHint = 6
 
 type DeviceConfig struct {
 	DeviceID    string `json:"device_id,omitempty"`
@@ -62,8 +72,8 @@ func (s *SafeWebSocket) WriteJSON(v any) error {
 }
 
 func main() {
-	serverFlag := flag.String("server", "http://localhost:8080", "Spartask API Sunucu Adresi")
-	frontendFlag := flag.String("frontend", "http://localhost:5173", "Spartask Web Panel Adresi")
+	serverFlag := flag.String("server", "", "SparTask adresi (ör. https://firma.spartask.ai); boşsa ilk eşleştirmede sorulur")
+	frontendFlag := flag.String("frontend", "", "Geliştirme: ayrı çalışan web paneli adresi (ör. http://localhost:5173); boşsa sunucu adresi")
 	watchDirFlag := flag.String("watch-dir", "", "İzlenecek yerel klasör yolu")
 	autostartFlag := flag.String("autostart", "", "Otomatik başlatma ayarı: 'enable' veya 'disable'")
 	resetFlag := flag.Bool("reset", false, "Kayıtlı cihaz bilgilerini sıfırla ve yeniden eşleştir")
@@ -84,6 +94,12 @@ func main() {
 	desktopRecordFlag := flag.String("desktop-record", "", "Geliştirme: virgülle ayrılmış programlarda (eczane.exe) masaüstü kaydı başlat; --out dosyasına yazar")
 	flag.Parse()
 	runnerOpts = runnerOptions{dataDir: *dataDirFlag, browserDebugPort: *browserDebugPortFlag}
+	serverGiven := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "server" {
+			serverGiven = true
+		}
+	})
 
 	if *versionFlag {
 		fmt.Printf("Spartask Desktop Runner %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
@@ -151,12 +167,19 @@ func main() {
 	}
 
 	config, err := loadConfig(configPath)
-	isFirstPair := false
-
-	if err != nil || config.DeviceToken == "" {
+	isFirstPair := err != nil || config.DeviceToken == ""
+	if !isFirstPair && serverGiven && !serveraddr.Same(*serverFlag, config.ServerURL) {
+		log.Printf("🔄 Bu cihaz %s ile eşleşmiş; --server=%s verildi, yeni adresle yeniden eşleştiriliyor.", config.ServerURL, *serverFlag)
 		isFirstPair = true
-		log.Println("🔍 Cihaz eşleştirilmemiş. Eşleştirme süreci başlatılıyor...")
-		token, err := startPairingFlow(*serverFlag, *frontendFlag, *noBrowserFlag)
+	}
+
+	if isFirstPair {
+		serverURL, err := pairingServer(serverGiven, *serverFlag)
+		if err != nil {
+			log.Fatalf("❌ %v", err)
+		}
+		log.Printf("🔍 Cihaz eşleştirilmemiş. %s ile eşleştirme başlatılıyor...", serverURL)
+		token, err := startPairingFlow(serverURL, pairingFrontend(*frontendFlag, serverURL), *noBrowserFlag)
 		if err != nil {
 			log.Fatalf("❌ Eşleştirme başarısız: %v", err)
 		}
@@ -165,7 +188,7 @@ func main() {
 		config = &DeviceConfig{
 			DeviceName:  hostname,
 			DeviceToken: token,
-			ServerURL:   *serverFlag,
+			ServerURL:   serverURL,
 		}
 
 		// İlk eşleştirmede otomatik başlangıcı aç. Ayrı bir veri klasörüyle çalışan
@@ -253,11 +276,35 @@ func main() {
 	}
 
 	// 2. WebSocket bağlantısını başlat ve canlı tut
-	runWebSocketClient(ctx, config, app, watchDir, *frontendFlag, *noBrowserFlag)
+	runWebSocketClient(ctx, config, app, watchDir, pairingFrontend(*frontendFlag, config.ServerURL), *noBrowserFlag)
 
 	// Tarayıcı işleri kapanmadan çıkılmaz; kalıcı profil ancak düzgün kapanışta yazılır.
 	cancel()
 	app.Wait()
+}
+
+// pairingServer is the server a new pairing goes to: --server when given, otherwise the address
+// the person types on the console, with the release build's default offered.
+func pairingServer(given bool, flagValue string) (string, error) {
+	if given {
+		return serveraddr.Normalize(flagValue)
+	}
+	return serveraddr.Ask(os.Stdin, os.Stdout, DefaultServerURL, stdinIsConsole())
+}
+
+func stdinIsConsole() bool {
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// pairingFrontend is the web address sent with pair/init. The server builds the pairing link from
+// the address the runner reached; older servers used this value instead, so it defaults to the
+// server itself, where SaaS and on-prem serve the web app. --frontend is for a separate dev server.
+func pairingFrontend(flagValue, serverURL string) string {
+	if strings.TrimSpace(flagValue) != "" {
+		return strings.TrimRight(strings.TrimSpace(flagValue), "/")
+	}
+	return serverURL
 }
 
 // 1. Eşleştirme Akışı (Browser-Based Single Click Pairing)
@@ -290,7 +337,10 @@ func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, er
 		PairURL   string `json:"pair_url"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&initRes); err != nil {
-		return "", err
+		return "", fmt.Errorf("eşleştirme yanıtı okunamadı (%s): %w", initURL, err)
+	}
+	if initRes.SessionID == "" || initRes.PairURL == "" {
+		return "", fmt.Errorf("sunucu eşleştirme bağlantısı döndürmedi (%s); adresin SparTask adresi olduğunu kontrol edin", initURL)
 	}
 
 	fmt.Println("\n==================================================================")
@@ -353,6 +403,7 @@ func runWebSocketClient(ctx context.Context, config *DeviceConfig, app *runnerAp
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 
+	failedDials := 0
 	for {
 		log.Printf("🔌 Spartask Sunucusuna bağlanılıyor: %s", config.ServerURL)
 
@@ -372,11 +423,16 @@ func runWebSocketClient(ctx context.Context, config *DeviceConfig, app *runnerAp
 				log.Printf("⚠️ Yeniden eşleştirme başarısız: %v. Lütfen --reset parametresi ile yeniden deneyin.", pairErr)
 			}
 
+			failedDials++
 			log.Printf("⚠️ Bağlantı kurulamadı: %v. 5 saniye sonra tekrar denenecek...", err)
+			if failedDials%dialFailuresBeforeHint == 0 {
+				log.Printf("ℹ️ Kayıtlı SparTask adresi: %s. Adres yanlışsa runner'ı --reset ile başlatıp doğru adresi girin.", config.ServerURL)
+			}
 			time.Sleep(5 * time.Second)
 			continue
 		}
 
+		failedDials = 0
 		safeWS.SetConn(conn)
 		app.flushOutbox()
 

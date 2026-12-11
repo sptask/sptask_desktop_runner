@@ -46,10 +46,27 @@ chmod +x sptask-runner
 
 > **Not (Windows SmartScreen):** Windows ilk kez çalıştırırken *"Windows kişisel bilgisayarınızı korudu"* uyarısı verebilir. Açılan pencerede **Ek Bilgi (More Info)** -> **Yine de Çalıştır (Run Anyway)** butonuna tıklayarak uygulamayı güvenle başlatabilirsiniz.
 
+### Eşleştirme
+
+İlk açılışta runner SparTask adresinizi sorar:
+
+```text
+SparTask adresiniz (Enter: https://spartask.ai): firma.spartask.ai
+```
+
+- SparTask bulutunda firmanızın adresini (`firma.spartask.ai`) yazın ya da Enter ile önerilen adresi kabul edin.
+- Kendi sunucunuzda (on-prem) kurulumun adresini yazın: `192.168.1.5:8080` ya da `https://spartask.sirketiniz.com`. Şema yazılmazsa yerel ağ adresleri `http`, alan adları `https` sayılır.
+- Runner tarayıcıda onay sayfasını açar; SparTask hesabınızla giriş yapıp **Onayla**ya basın. Sayfa açılmazsa konsoldaki bağlantıyı tarayıcıya yapıştırın.
+- Adres bir kez kaydedilir; sonraki açılışlarda sorulmaz. Başka bir adrese bağlamak için `--reset` ile başlatın ya da `--server=<adres>` verin.
+- Konsolu olmayan bir ortamda (servis, betik) adres `--server` ile verilmelidir.
+
 ### 2. Komut Satırı Parametreleri
 ```bash
-# Özel sunucu veya web paneline bağlanma (Geliştirme ortamı için):
-./sptask-runner --server=https://api.spartask.com --frontend=https://app.spartask.com
+# Adresi sormadan belirli bir SparTask adresine eşleştirme:
+./sptask-runner --server=https://firma.spartask.ai
+
+# Geliştirme: API ve web paneli ayrı portlarda çalışırken:
+./sptask-runner --server=http://localhost:8080 --frontend=http://localhost:5173
 
 # Özel bir izleme klasörü tanımlama:
 ./sptask-runner --watch-dir="C:\Muhasebe\Gelenler"

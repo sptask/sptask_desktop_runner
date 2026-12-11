@@ -37,7 +37,8 @@ jobs:
             VERSION="v1.0.0-dev"
           fi
           
-          LDFLAGS="-s -w -X main.Version=$VERSION"
+          # The address a release build offers on first start (Enter accepts it; on-prem users type theirs).
+          LDFLAGS="-s -w -X main.Version=$VERSION -X main.DefaultServerURL=https://spartask.ai"
 
           echo "🚀 Building for version: $VERSION"
 
