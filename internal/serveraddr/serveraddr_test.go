@@ -76,3 +76,33 @@ func TestSame(t *testing.T) {
 		t.Fatal("different or empty servers reported as same")
 	}
 }
+
+func TestNormalizeFixedEdgeCases(t *testing.T) {
+	for raw, want := range map[string]string{
+		"::1":                                "http://[::1]",
+		"[::1]:8080":                         "http://[::1]:8080",
+		"firma.spartask.ai/x?next=https://y": "https://firma.spartask.ai",
+		"https://spartask.ai:443":            "https://spartask.ai",
+		"http://127.0.0.1:80":                "http://127.0.0.1",
+		"HTTPS://Firma.SparTask.ai.":         "https://firma.spartask.ai",
+		"sirket.local":                       "http://sirket.local",
+		"sunucu.lan:8080":                    "http://sunucu.lan:8080",
+		"spartask.firma.com.tr:8080":         "https://spartask.firma.com.tr:8080",
+	} {
+		got, err := Normalize(raw)
+		if err != nil || got != want {
+			t.Errorf("Normalize(%q) = %q, %v; want %q", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"host.example:99999", "host.example:0", "firma.spartask.ai:", "firma.spartask.ai:abc"} {
+		if got, err := Normalize(raw); err == nil {
+			t.Errorf("Normalize(%q) = %q, want error", raw, got)
+		}
+	}
+}
+
+func TestSameIgnoresDefaultPorts(t *testing.T) {
+	if !Same("https://spartask.ai", "https://spartask.ai:443") || !Same("http://127.0.0.1", "127.0.0.1:80") {
+		t.Fatal("default ports should not make servers differ")
+	}
+}

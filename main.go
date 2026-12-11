@@ -1,6 +1,7 @@
 ﻿package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -170,6 +171,10 @@ func main() {
 	}
 
 	config, err := loadConfig(configPath)
+	previousWatchDir := ""
+	if err == nil {
+		previousWatchDir = config.WatchDir
+	}
 	isFirstPair := err != nil || config.DeviceToken == ""
 	if !isFirstPair && serverGiven && !serveraddr.Same(*serverFlag, config.ServerURL) {
 		log.Printf("🔄 Bu cihaz %s ile eşleşmiş; --server=%s verildi, yeni adresle yeniden eşleştiriliyor.", config.ServerURL, *serverFlag)
@@ -179,14 +184,16 @@ func main() {
 	if isFirstPair {
 		serverURL, token, err := pairDevice(serverGiven, *serverFlag, *frontendFlag, *noBrowserFlag)
 		if err != nil {
-			log.Fatalf("❌ Eşleştirme başarısız: %v", err)
+			fatalf("❌ Eşleştirme başarısız: %v", err)
 		}
 
 		hostname, _ := os.Hostname()
+		// A new pairing (first one, or another server) keeps the folder the person chose to watch.
 		config = &DeviceConfig{
 			DeviceName:  hostname,
 			DeviceToken: token,
 			ServerURL:   serverURL,
+			WatchDir:    previousWatchDir,
 		}
 
 		// İlk eşleştirmede otomatik başlangıcı aç. Ayrı bir veri klasörüyle çalışan
@@ -235,7 +242,7 @@ func main() {
 	safeWS := &SafeWebSocket{}
 	app, err := newRunnerApp(ctx, safeWS, *browserPathFlag)
 	if err != nil {
-		log.Fatalf("❌ Masaüstü asistanı hazırlanamadı: %v", err)
+		fatalf("❌ Masaüstü asistanı hazırlanamadı: %v", err)
 	}
 
 	// 1. Folder Watcher Kurulumu
@@ -281,6 +288,19 @@ func main() {
 	app.Wait()
 }
 
+// fatalf logs the error and exits. A double-clicked runner's window closes when it exits, so with a
+// console the person presses Enter first and can read the message.
+func fatalf(format string, args ...any) {
+	log.Printf(format, args...)
+	if serveraddr.StdinIsConsole() {
+		fmt.Print("Kapatmak için Enter'a basın...")
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			log.Printf("konsol okunamadı: %v", err)
+		}
+	}
+	os.Exit(1)
+}
+
 // pairingServer is the server a new pairing goes to: --server when given, otherwise the address
 // the person types on the console, with the release build's default offered.
 func pairingServer(given bool, flagValue string) (string, error) {
@@ -300,9 +320,9 @@ func pairDevice(serverGiven bool, serverFlag, frontendFlag string, noBrowser boo
 			return "", "", err
 		}
 		log.Printf("🔍 Cihaz eşleştirilmemiş. %s ile eşleştirme başlatılıyor...", serverURL)
-		token, err := startPairingFlow(serverURL, pairingFrontend(frontendFlag, serverURL), noBrowser)
+		answered, token, err := startPairingFlow(serverURL, pairingFrontend(frontendFlag, serverURL), noBrowser)
 		if err == nil {
-			return serverURL, token, nil
+			return answered, token, nil
 		}
 		if serverGiven || !serveraddr.StdinIsConsole() || attempt >= maxPairAttempts {
 			return "", "", err
@@ -323,7 +343,7 @@ func pairingFrontend(flagValue, serverURL string) string {
 }
 
 // 1. Eşleştirme Akışı (Browser-Based Single Click Pairing)
-func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, error) {
+func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, string, error) {
 	hostname, err := os.Hostname()
 	if err != nil {
 		hostname = "Ofis-Bilgisayari"
@@ -338,13 +358,13 @@ func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, er
 
 	resp, err := http.Post(initURL, "application/json", bytes.NewBuffer(reqBody))
 	if err != nil {
-		return "", fmt.Errorf("sunucuya bağlanılamadı (%s): %w", initURL, err)
+		return "", "", fmt.Errorf("sunucuya bağlanılamadı (%s): %w", initURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("sunucu hata döndürdü (%d): %s", resp.StatusCode, string(body))
+		return "", "", fmt.Errorf("sunucu hata döndürdü (%d): %s", resp.StatusCode, string(body))
 	}
 
 	var initRes struct {
@@ -352,10 +372,15 @@ func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, er
 		PairURL   string `json:"pair_url"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&initRes); err != nil {
-		return "", fmt.Errorf("eşleştirme yanıtı okunamadı (%s): %w", initURL, err)
+		return "", "", fmt.Errorf("eşleştirme yanıtı okunamadı (%s): %w", initURL, err)
+	}
+	// The server may redirect (http to https, an old address to a new one): the address that answered
+	// is the one to poll, keep and connect to. The WebSocket dial does not follow redirects.
+	if answered := resp.Request.URL; answered != nil && answered.Host != "" {
+		serverURL = answered.Scheme + "://" + answered.Host
 	}
 	if initRes.SessionID == "" || initRes.PairURL == "" {
-		return "", fmt.Errorf("sunucu eşleştirme bağlantısı döndürmedi (%s); adresin SparTask adresi olduğunu kontrol edin", initURL)
+		return "", "", fmt.Errorf("sunucu eşleştirme bağlantısı döndürmedi (%s); adresin SparTask adresi olduğunu kontrol edin", initURL)
 	}
 
 	fmt.Println("\n==================================================================")
@@ -385,7 +410,7 @@ func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, er
 	for {
 		select {
 		case <-timeout:
-			return "", fmt.Errorf("eşleştirme süresi doldu (10 dakika)")
+			return "", "", fmt.Errorf("eşleştirme süresi doldu (10 dakika)")
 		case <-ticker.C:
 			fmt.Print(".")
 			pollResp, err := http.Get(statusURL)
@@ -402,9 +427,9 @@ func startPairingFlow(serverURL, frontendURL string, noBrowser bool) (string, er
 
 			if statusRes.Status == "APPROVED" && statusRes.DeviceToken != "" {
 				fmt.Println("\n🎉 Cihaz web panelinden başarıyla onaylandı!")
-				return statusRes.DeviceToken, nil
+				return serverURL, statusRes.DeviceToken, nil
 			} else if statusRes.Status == "EXPIRED" || statusRes.Status == "REJECTED" {
-				return "", fmt.Errorf("eşleştirme reddedildi veya süresi doldu")
+				return "", "", fmt.Errorf("eşleştirme reddedildi veya süresi doldu")
 			}
 		}
 	}
@@ -427,8 +452,9 @@ func runWebSocketClient(ctx context.Context, config *DeviceConfig, app *runnerAp
 			if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 				log.Println("❌ Kayıtlı cihaz anahtarı sunucu tarafından reddedildi (cihaz veritabanında bulunamadı veya oturum geçersiz).")
 				log.Println("🔄 Yeni cihaz eşleştirme süreci başlatılıyor...")
-				newToken, pairErr := startPairingFlow(config.ServerURL, frontendURL, noBrowser)
+				answered, newToken, pairErr := startPairingFlow(config.ServerURL, frontendURL, noBrowser)
 				if pairErr == nil && newToken != "" {
+					config.ServerURL = answered
 					config.DeviceToken = newToken
 					_ = saveConfig(getConfigPath(), config)
 					wsURL = getWebSocketURL(config.ServerURL, config.DeviceToken)
